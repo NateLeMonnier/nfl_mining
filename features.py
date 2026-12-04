@@ -19,6 +19,7 @@ Usage:
 from pathlib import Path
 
 import nflreadpy as nfl
+import numpy as np
 import polars as pl
 
 SEASONS = range(2016, 2026)
@@ -61,10 +62,16 @@ WR_EFFICIENCY = ["epa_per_target", "catch_pct_over_exp", "yac_over_exp", "yards_
 
 TE_STYLE = [
     "adot", "deep_rate", "behind_los_rate", "middle_rate", "inside_20_rate",
-    "short_route_share", "intermediate_route_share", "rush_share",
-    "targets_per_snap",
+    # rush_share dropped: 82% of TE seasons have 0 carries, so 2-3 gadget
+    # carries became a z-score outlier that formed its own cluster.
+    "short_route_share", "intermediate_route_share", "targets_per_snap",
 ]
 TE_EFFICIENCY = ["epa_per_target", "catch_rate", "yards_per_target"]
+# TE style columns computed per target; shrunk toward the season mean in te_features.
+TE_TARGET_RATES = [
+    "adot", "deep_rate", "behind_los_rate", "middle_rate", "inside_20_rate",
+    "short_route_share", "intermediate_route_share",
+]
 
 
 # ---------------------------------------------------------------- loading
@@ -176,6 +183,7 @@ def _target_profile(pbp):
             pl.len().alias("targets"),
             pl.col("posteam").last().alias("team"),
             pl.col("air_yards").mean().alias("adot"),
+            pl.col("air_yards").var().alias("air_yards_var"),
             _rate(pl.col("air_yards") >= DEEP_AIR_YARDS, pl.col("air_yards").is_not_null()).alias("deep_rate"),
             _rate(pl.col("air_yards") <= 0, pl.col("air_yards").is_not_null()).alias("behind_los_rate"),
             _rate(pl.col("pass_location") == "middle", pl.col("pass_location").is_not_null()).alias("middle_rate"),
@@ -336,7 +344,10 @@ def te_features(raw):
         )
         .with_columns((pl.col("targets") / pl.col("offense_snaps")).alias("targets_per_snap"))
     )
-    return _with_touch_shares(df).select(
+    # Blocking TEs have few targets, so their target-shape rates are noisy.
+    df = shrink_to_season_mean(_with_touch_shares(df), TE_TARGET_RATES, "targets",
+                               {"adot": "air_yards_var"})
+    return df.select(
         "player_id", "player_name", "season", "team", "targets", "carries",
         "snap_share", *TE_STYLE, *TE_EFFICIENCY,
     )
@@ -347,11 +358,52 @@ def te_features(raw):
 def zscore_within_season(df, cols):
     """Standardize each column within its season to remove league-wide drift.
 
-    Missing values are set to 0 after scaling, i.e. the season mean. This
-    mainly affects target-shape features for TEs with zero targets.
+    Missing values are set to 0 after scaling, i.e. the season mean.
     """
     return df.with_columns(
         ((pl.col(c) - pl.col(c).mean().over("season")) / pl.col(c).std().over("season"))
         .fill_null(0).fill_nan(0)
         for c in cols
     )
+
+
+def shrink_to_season_mean(df, cols, n_col, within_var=None):
+    """Empirical-Bayes shrinkage of per-player rates toward the season mean.
+
+    Each value x from n plays becomes (n*x + m*mu) / (n + m), where mu is the
+    n-weighted season mean and m = sigma2 / tau2 is the prior strength in plays:
+    sigma2 is play-to-play variance (mu*(1-mu) for a 0/1 rate, otherwise the
+    n-weighted mean of the column named in within_var), tau2 is the true
+    between-player variance, estimated by method of moments on training seasons
+    as weighted total variance minus sigma2 * players / plays. If tau2 <= 0 the
+    column is set to mu. Rows with n == 0 or a missing value also get mu.
+    """
+    within_var = within_var or {}
+    n = pl.col(n_col).fill_null(0)
+    df = df.with_columns(
+        ((pl.col(c) * n).sum() / pl.when(pl.col(c).is_not_null()).then(n).sum())
+        .over("season").alias(f"_mu_{c}")
+        for c in cols
+    )
+    train = df.filter(pl.col("season").is_in(list(TRAIN_SEASONS)) & (n > 0))
+    priors = {}
+    for c in cols:
+        t = train.filter(pl.col(c).is_not_null())
+        w, x, mu = t[n_col].to_numpy(), t[c].to_numpy(), t[f"_mu_{c}"].to_numpy()
+        if c in within_var:
+            v = t[within_var[c]].to_numpy()
+            ok = ~np.isnan(v)
+            sigma2 = np.average(v[ok], weights=w[ok])
+        else:
+            sigma2 = np.average(mu * (1 - mu), weights=w)
+        tau2 = np.average((x - mu) ** 2, weights=w) - sigma2 * len(w) / w.sum()
+        priors[c] = sigma2 / tau2 if tau2 > 0 else np.inf
+    print("shrinkage prior strength m (plays):",
+          ", ".join(f"{c}={m:.0f}" for c, m in priors.items()))
+    return df.with_columns(
+        pl.when(pl.col(c).is_null() | (n == 0)).then(pl.col(f"_mu_{c}"))
+        .otherwise((n * pl.col(c) + m * pl.col(f"_mu_{c}")) / (n + m))
+        .alias(c)
+        if np.isfinite(m) else pl.col(f"_mu_{c}").alias(c)
+        for c, m in priors.items()
+    ).drop(f"_mu_{c}" for c in cols)
