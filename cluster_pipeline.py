@@ -43,7 +43,8 @@ CONTINUUM_SIL = 0.25
 SEED = 42
 N_INIT = 50
 N_CLOSEST = 5
-LABEL_MIN_SEASONS = 5  # label players with at least this many training seasons
+LABEL_MIN_SEASONS = 5  # label players with at least this many training seasons,
+MAX_TYPICAL_LABELS = 40  # raising the cutoff until at most this many qualify
 OUTLIER_Q = 0.95       # also label seasons beyond this quantile of r-D centroid distance
 
 FIG_DIR = Path(__file__).parent / "figures"
@@ -181,8 +182,12 @@ def biplot(res):
     pos, train, Z_train, km, pca, var = res.pos, res.train, res.Z_train, res.km, res.pca, res.var
     cum = np.cumsum(var)
     train = train.with_row_index("row")
+    # Raise the season cutoff until the typical-season labels fit (WR has many long careers).
+    n_seasons = train.group_by("player_id").len()["len"]
+    min_seasons = next(t for t in range(LABEL_MIN_SEASONS, n_seasons.max() + 1)
+                       if (n_seasons >= t).sum() <= MAX_TYPICAL_LABELS)
     typical = (
-        train.filter(pl.len().over("player_id") >= LABEL_MIN_SEASONS)
+        train.filter(pl.len().over("player_id") >= min_seasons)
         .sort("centroid_dist")
         .group_by("player_id", maintain_order=True)
         .first()
@@ -199,13 +204,20 @@ def biplot(res):
     ax.scatter(Z_train[is_typical, 0], Z_train[is_typical, 1], c=km.labels_[is_typical],
                cmap="tab10", vmin=0, vmax=9, s=45, edgecolors="black", linewidths=0.6,
                label=f"most typical season, {pos.name.upper()}s with "
-                     f"{LABEL_MIN_SEASONS}+ seasons")
+                     f"{min_seasons}+ seasons")
     ax.scatter(Z_train[is_outlier, 0], Z_train[is_outlier, 1], c=km.labels_[is_outlier],
                cmap="tab10", vmin=0, vmax=9, s=45, marker="D", edgecolors="black",
                linewidths=0.6, label=f"outlier: top {1 - OUTLIER_Q:.0%} distance to "
                                      f"own centroid in {res.r}-D (italic)")
     ax.scatter(km.cluster_centers_[:, 0], km.cluster_centers_[:, 1], marker="X",
                s=200, c=range(res.k), cmap="tab10", vmin=0, vmax=9, edgecolors="black")
+    # Ring of points around each centroid that labels must avoid: the X marker
+    # is much larger than a single point.
+    angles = np.linspace(0, 2 * np.pi, 8, endpoint=False)
+    radius = 0.035 * np.ptp(Z_train[:, :2], axis=0)
+    ring = (km.cluster_centers_[:, None, :2]
+            + radius * np.c_[np.cos(angles), np.sin(angles)]).reshape(-1, 2)
+    avoid = np.r_[km.cluster_centers_[:, :2], ring]
     # Loading arrows scaled to the score range so they are readable on the same axes.
     scale = 0.8 * np.abs(Z_train[:, :2]).max() / np.abs(pca.components_[:2]).max()
     feat_texts = []
@@ -213,20 +225,29 @@ def biplot(res):
         dx, dy = pca.components_[0, j] * scale, pca.components_[1, j] * scale
         ax.arrow(0, 0, dx, dy, color="black", alpha=0.35, width=0.01, head_width=0.08)
         feat_texts.append(ax.text(dx * 1.04, dy * 1.04, feat, fontsize=8, color="dimgray"))
+    # Last name only, plus first initial when two labeled players share a last name.
+    labeled = (
+        pl.concat([typical.select(train.columns), outliers]).unique("row")
+        .with_columns(pl.col("player_name").str.split(" ").list.last().alias("last"))
+        .with_columns(
+            pl.when(pl.col("player_id").n_unique().over("last") > 1)
+            .then(pl.col("player_name").str.slice(0, 1) + ". " + pl.col("last"))
+            .otherwise(pl.col("last")).alias("label")
+        )
+    )
     texts = feat_texts + [
-        ax.text(*Z_train[r["row"], :2],
-                f"{r['player_name'].split()[-1]} '{r['season'] % 100:02d}",
+        ax.text(*Z_train[r["row"], :2], f"{r['label']} '{r['season'] % 100:02d}",
                 fontsize=7.5, style="italic" if is_outlier[r["row"]] else "normal")
-        for r in pl.concat([typical.select(train.columns), outliers])
-        .unique("row").iter_rows(named=True)
+        for r in labeled.iter_rows(named=True)
     ]
     shown = is_typical | is_outlier
     ax.margins(0.06)
     adjust_text(
         texts, ax=ax,
-        x=np.r_[Z_train[shown, 0], km.cluster_centers_[:, 0]],
-        y=np.r_[Z_train[shown, 1], km.cluster_centers_[:, 1]],
-        expand=(1.3, 1.6),
+        x=np.r_[Z_train[shown, 0], avoid[:, 0]],
+        y=np.r_[Z_train[shown, 1], avoid[:, 1]],
+        expand=(1.4, 1.8),
+        force_text=(0.3, 0.5),
         arrowprops=dict(arrowstyle="-", color="gray", lw=0.5),
     )
     # Gray legend markers: color means cluster, marker shape means why it is labeled.

@@ -9,7 +9,7 @@ import matplotlib.pyplot as plt
 from cluster_pipeline import Position, run
 from features import WR_EFFICIENCY, WR_STYLE, wr_features
 
-K = 2  # rule pick (silhouette 0.201; k=3 drops to 0.179)
+K = 3  # rule pick (shortlist k = 2, 3; silhouette 0.225 vs 0.206)
 
 run(Position("wr", wr_features, WR_STYLE, WR_EFFICIENCY, k=K))
 

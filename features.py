@@ -47,21 +47,25 @@ QB_STYLE = [
 ]
 QB_EFFICIENCY = ["epa_per_dropback", "cpoe", "success_rate", "sack_rate"]
 
+# Field-position and down-distance features are team-relative (observed /
+# expected given the team's own situational mix): raw inside-10 and
+# short-yardage carry rates track how often the offense gets there, which
+# leaks team success into the style clusters.
 RB_STYLE = [
-    "pct_8_box", "avg_time_to_los", "outside_run_rate", "short_yardage_rate",
-    "inside_10_rate", "target_rate", "adot", "screen_share",
+    "pct_8_box", "avg_time_to_los", "outside_run_rate", "short_yardage_index",
+    "goal_line_index", "target_rate", "adot", "screen_share",
 ]
 RB_EFFICIENCY = ["ryoe_per_att", "epa_per_carry", "success_rate", "yards_per_target"]
 
+# inside_20_rate dropped from WR and TE: red-zone share tracks offense quality.
 WR_STYLE = [
     "avg_cushion", "avg_separation", "adot", "deep_rate", "behind_los_rate",
-    "middle_rate", "inside_20_rate", "short_route_share",
-    "intermediate_route_share", "rush_share",
+    "middle_rate", "short_route_share", "intermediate_route_share", "rush_share",
 ]
 WR_EFFICIENCY = ["epa_per_target", "catch_pct_over_exp", "yac_over_exp", "yards_per_target"]
 
 TE_STYLE = [
-    "adot", "deep_rate", "behind_los_rate", "middle_rate", "inside_20_rate",
+    "adot", "deep_rate", "behind_los_rate", "middle_rate",
     # rush_share dropped: 82% of TE seasons have 0 carries, so 2-3 gadget
     # carries became a z-score outlier that formed its own cluster.
     "short_route_share", "intermediate_route_share", "targets_per_snap",
@@ -69,7 +73,7 @@ TE_STYLE = [
 TE_EFFICIENCY = ["epa_per_target", "catch_rate", "yards_per_target"]
 # TE style columns computed per target; shrunk toward the season mean in te_features.
 TE_TARGET_RATES = [
-    "adot", "deep_rate", "behind_los_rate", "middle_rate", "inside_20_rate",
+    "adot", "deep_rate", "behind_los_rate", "middle_rate",
     "short_route_share", "intermediate_route_share",
 ]
 
@@ -187,13 +191,40 @@ def _target_profile(pbp):
             _rate(pl.col("air_yards") >= DEEP_AIR_YARDS, pl.col("air_yards").is_not_null()).alias("deep_rate"),
             _rate(pl.col("air_yards") <= 0, pl.col("air_yards").is_not_null()).alias("behind_los_rate"),
             _rate(pl.col("pass_location") == "middle", pl.col("pass_location").is_not_null()).alias("middle_rate"),
-            _rate(pl.col("yardline_100") <= 20).alias("inside_20_rate"),
             _rate(pl.col("route_group") == "short", has_route).alias("short_route_share"),
             _rate(pl.col("route_group") == "intermediate", has_route).alias("intermediate_route_share"),
             _rate(pl.col("route_group") == "screen", has_route).alias("screen_share"),
             pl.col("epa").mean().alias("epa_per_target"),
             pl.col("complete_pass").mean().alias("catch_rate"),
             pl.col("yards_gained").mean().alias("yards_per_target"),
+        )
+    )
+
+
+def _team_relative_index(runs):
+    """Observed / expected short-yardage and goal-line carries per rusher-season.
+
+    Expected = the rusher's carries for each team times that team's share of
+    designed runs in the situation, summed over teams (handles trades).
+    1 = used in the situation as often as the team's average carry; a
+    goal-line specialist is well above 1, a change-of-pace back below.
+    """
+    short = (pl.col("ydstogo") <= 2).cast(pl.Int64)
+    goal = (pl.col("yardline_100") <= 10).cast(pl.Int64)
+    team = runs.group_by("posteam", "season").agg(
+        (short.sum() / pl.len()).alias("team_short_rate"),
+        (goal.sum() / pl.len()).alias("team_goal_rate"),
+    )
+    return (
+        runs.group_by(pl.col("rusher_id").alias("player_id"), "posteam", "season")
+        .agg(pl.len().alias("n"), short.sum().alias("short"), goal.sum().alias("goal"))
+        .join(team, on=["posteam", "season"])
+        .group_by("player_id", "season")
+        .agg(
+            (pl.col("short").sum() / (pl.col("n") * pl.col("team_short_rate")).sum())
+            .alias("short_yardage_index"),
+            (pl.col("goal").sum() / (pl.col("n") * pl.col("team_goal_rate")).sum())
+            .alias("goal_line_index"),
         )
     )
 
@@ -208,11 +239,10 @@ def _carry_profile(pbp):
             pl.len().alias("carries"),
             pl.col("posteam").last().alias("rush_team"),
             _rate(pl.col("run_gap") == "end", pl.col("run_location").is_not_null()).alias("outside_run_rate"),
-            _rate(pl.col("ydstogo") <= 2).alias("short_yardage_rate"),
-            _rate(pl.col("yardline_100") <= 10).alias("inside_10_rate"),
             pl.col("epa").mean().alias("epa_per_carry"),
             pl.col("success").mean().alias("success_rate"),
         )
+        .join(_team_relative_index(runs), on=["player_id", "season"], how="left")
     )
 
 

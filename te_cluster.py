@@ -8,7 +8,7 @@ import matplotlib.pyplot as plt
 from cluster_pipeline import Position, run
 from features import TE_EFFICIENCY, TE_STYLE, te_features
 
-K = 2  # rule pick (silhouette 0.210; k=3 drops to 0.149)
+K = 2  # rule pick (silhouette 0.239; k=3 drops to 0.177)
 
 run(Position("te", te_features, TE_STYLE, TE_EFFICIENCY, k=K))
 
