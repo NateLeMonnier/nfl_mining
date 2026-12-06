@@ -34,6 +34,9 @@ from matplotlib.patches import Patch
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
 from sklearn.metrics import silhouette_score
+from sklearn.cluster import AgglomerativeClustering
+from sklearn.metrics import adjusted_rand_score
+from sklearn.metrics.cluster import contingency_matrix
 
 from features import TRAIN_SEASONS, load_raw, zscore_within_season
 
@@ -407,6 +410,95 @@ def report_holdout(res):
         print(res.hold.select("player_name", "team", "cluster", "centroid_dist")
               .sort("cluster", "centroid_dist"))
 
+def plot_and_compare(res, names = None):
+    tracked_players = {
+        "rb": [
+            "Derrick Henry", "Christian McCaffrey", "Saquon Barkley",
+            "Alvin Kamara", "Nick Chubb", "Josh Jacobs", "Aaron Jones",
+            "Ezekiel Elliott", "Joe Mixon", "Austin Ekeler",
+        ],
+        "wr": [
+            "Davante Adams", "Tyreek Hill", "Stefon Diggs", "Mike Evans",
+            "Cooper Kupp", "Justin Jefferson", "CeeDee Lamb",
+            "Ja'Marr Chase", "A.J. Brown", "Deebo Samuel",
+        ],
+        "te": [
+            "Travis Kelce", "George Kittle", "Mark Andrews", "Dallas Goedert",
+            "Tyler Higbee", "David Njoku", "T.J. Hockenson", "Evan Engram",
+            "Hunter Henry", "Dalton Schultz",
+        ],
+    }
+
+    if names is None:
+        names = tracked_players[res.pos.name]
+
+    trajectories(res, names, nrows=2, ncols=5)
+
+    # Give Ward the same training PCA scores and cluster count as K-means.
+    scores = res.Z_train
+    kmeans_labels = res.km.labels_
+    ward_labels = AgglomerativeClustering(
+        n_clusters=res.k,
+        linkage="ward",
+    ).fit_predict(scores)
+
+    print(f"K-means silhouette: {silhouette_score(scores, kmeans_labels):.3f}")
+    print(f"Ward silhouette:    {silhouette_score(scores, ward_labels):.3f}")
+    print(f"Adjusted Rand index: {adjusted_rand_score(kmeans_labels, ward_labels):.3f}")
+    overlap = contingency_matrix(kmeans_labels, ward_labels)
+
+    # Each percentage is relative to its K-means cluster (one row).
+    row_pct = 100 * overlap / overlap.sum(axis=1, keepdims=True)
+
+    fig, ax = plt.subplots(figsize=(7, 5), layout="constrained")
+    image = ax.imshow(row_pct, cmap="Blues", vmin=0, vmax=100)
+
+    ax.set_xticks(range(overlap.shape[1]), np.unique(ward_labels))
+    ax.set_yticks(range(overlap.shape[0]), np.unique(kmeans_labels))
+    ax.set_xlabel("Ward cluster")
+    ax.set_ylabel("K-means cluster")
+    ax.set_title("Player-season overlap, 2016–2024")
+
+    for (row, col), count in np.ndenumerate(overlap):
+        pct = row_pct[row, col]
+        ax.text(
+            col, row, f"{count}\n({pct:.1f}%)",
+            ha="center", va="center",
+            color="white" if pct > 55 else "black",
+        )
+
+    fig.colorbar(image, ax=ax, label="% of K-means cluster")
+    _save(fig, res.pos, "cluster_overlap")
+
+    fig, axes = plt.subplots(
+        1, 2, figsize=(12, 5), sharex=True, sharey=True,
+        layout="constrained",
+    )
+
+    panels = [
+        ("K-means", kmeans_labels, "tab10"),
+        ("Ward", ward_labels, "Set2"),
+    ]
+
+    for ax, (title, labels, palette) in zip(axes, panels):
+        colors = plt.get_cmap(palette)
+
+        for cluster in np.unique(labels):
+            mask = labels == cluster
+            ax.scatter(
+                scores[mask, 0], scores[mask, 1],
+                color=colors(int(cluster)), s=24, alpha=0.65,
+                label=f"Cluster {cluster} (n={mask.sum()})",
+            )
+
+        ax.set_title(title)
+        ax.set_xlabel(f"PC1 ({res.var[0]:.1%})")
+        ax.grid(alpha=0.2)
+        ax.legend()
+
+    axes[0].set_ylabel(f"PC2 ({res.var[1]:.1%})")
+    fig.suptitle(f"Clustering on {res.r} PCs, shown in two dimensions")
+    _save(fig, res.pos, "kmeans_vs_ward")
 
 def trajectories(res, names, nrows, ncols):
     """One panel per player: seasons in order on the PC1-PC2 plane, colored by
