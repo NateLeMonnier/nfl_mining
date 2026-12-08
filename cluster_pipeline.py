@@ -50,8 +50,7 @@ N_INIT = 50
 N_CLOSEST = 5
 LABEL_MIN_SEASONS = 5  # only players with at least this many training seasons get a "typical" label
 LABEL_PER_CLUSTER = 5  # label this many closest-to-centroid players per cluster
-N_LABELS = 20          # minimum labeled players; any shortfall is filled with top-yardage players
-N_OUTLIERS = 8         # optionally also label this many seasons farthest from their own centroid
+N_OUTLIERS = 8        # optionally also label this many seasons farthest from their own centroid
 
 FIG_DIR = Path(__file__).parent / "figures"
 DATA_DIR = Path(__file__).parent / "data"
@@ -72,7 +71,6 @@ class Position:
     efficiency: list[str] # profiled per cluster, never clustered on
     r: int | None = None  # None: smallest r reaching VAR_TARGET
     k: int | None = None  # None: silhouette rule pick
-    yards: pl.Expr | None = None  # season yards; ranks the extra biplot labels (None: next-closest)
 
 
 @dataclass
@@ -249,17 +247,16 @@ def biplot(res):
     Labels, one season per player:
       1. the LABEL_PER_CLUSTER closest-to-centroid long-career players in each
          cluster (circles), each at the season closest to their own centroid;
-      2. if that is fewer than N_LABELS players, the shortfall filled with the
-         highest-yardage players, rotating through the clusters so each gets its
-         top-yardage players first (triangles), each at their best-yardage season;
-      3. optionally the N_OUTLIERS seasons farthest from their own centroid in
+      2. optionally the N_OUTLIERS seasons farthest from their own centroid in
          all r dims (diamonds, italic). An r-D outlier can sit mid-plot in this
          2-D view.
+
+    The legend goes inside the axes when some spot is clear of labels, labeled
+    points, centroids and loading arrows; otherwise it sits outside on the right.
     """
     pos, train, Z, km, pca, var = res.pos, res.train, res.Z_train, res.km, res.pca, res.var
     cum = np.cumsum(var)
-    rank_key = pos.yards.fill_null(0) if pos.yards is not None else -pl.col("centroid_dist")
-    train = train.with_row_index("row").with_columns(rank_key.alias("label_rank"))
+    train = train.with_row_index("row")
     cols = train.columns
     typical = (
         train.filter(pl.len().over("player_id") >= LABEL_MIN_SEASONS)
@@ -271,25 +268,12 @@ def biplot(res):
         .head(LABEL_PER_CLUSTER)
     )
     outliers = train.sort("centroid_dist", descending=True).head(N_OUTLIERS)
-    base = pl.concat([typical.select(cols), outliers]).unique("row")
-    need = max(0, N_LABELS - base["player_id"].n_unique())
-    fill = (
-        train.filter(~pl.col("player_id").is_in(base["player_id"].to_list()))
-        .sort("label_rank", descending=True)
-        .group_by("player_id", maintain_order=True)
-        .first()  # each player's best-yardage season
-        .with_columns(pl.col("label_rank").rank("ordinal", descending=True).over("cluster").alias("rk"))
-        .sort("rk", "cluster")
-        .head(need)
-        .select(cols)
-    )
-    labeled = pl.concat([base, fill]).unique("row")
+    labeled = pl.concat([typical.select(cols), outliers]).unique("row")
 
     idx = np.arange(len(train))
     is_typical = np.isin(idx, typical["row"].to_numpy())
     is_outlier = np.isin(idx, outliers["row"].to_numpy())
-    is_fill = np.isin(idx, fill["row"].to_numpy())
-    faded = ~(is_typical | is_outlier | is_fill)
+    faded = ~(is_typical | is_outlier)
     colors = _colors(km.labels_)
 
     fig, ax = plt.subplots(figsize=(12, 9.5))
@@ -300,7 +284,6 @@ def biplot(res):
 
     scatter(faded, alpha=0.2, s=14)
     scatter(is_typical, s=45, edgecolors="black", linewidths=0.6)
-    scatter(is_fill, s=55, marker="^", edgecolors="black", linewidths=0.6)
     scatter(is_outlier, s=45, marker="D", edgecolors="black", linewidths=0.6)
     ax.scatter(km.cluster_centers_[:, 0], km.cluster_centers_[:, 1], marker="X",
                s=200, c=_colors(np.arange(res.k)), edgecolors="black")
@@ -324,7 +307,7 @@ def biplot(res):
                 style="italic" if is_outlier[row["row"]] else "normal", path_effects=HALO)
         for row in labeled.iter_rows(named=True)
     ]
-    shown = is_typical | is_fill | is_outlier
+    shown = is_typical | is_outlier
     adjust_text(
         feat_texts + label_texts, ax=ax,
         x=np.r_[Z[shown, 0], km.cluster_centers_[:, 0]],
@@ -333,22 +316,29 @@ def biplot(res):
         arrowprops=dict(arrowstyle="-", color="gray", lw=0.5),
     )
 
-    # Legend sits outside the axes (adjust_text cannot see it, so it must not overlap labels).
     # Color = cluster; marker shape = why a season is labeled.
     gray = dict(ls="", mfc="lightgray", mec="black")
     handles = _cluster_handles(np.bincount(km.labels_, minlength=res.k)) + [
         Line2D([], [], marker="o", **gray,
                label=f"{LABEL_PER_CLUSTER} closest to centroid per cluster "
                      f"({pos.name.upper()}s with {LABEL_MIN_SEASONS}+ seasons)"),
-        Line2D([], [], marker="^", **gray,
-               label=f"top yardage, fills to {N_LABELS} labeled players"),
         *([Line2D([], [], marker="D", **gray,
                   label=f"{N_OUTLIERS} farthest from own centroid in {res.r}-D (italic)")]
           if N_OUTLIERS else []),
         Line2D([], [], marker="X", ms=10, **gray, label="cluster centroid"),
     ]
-    ax.legend(handles=handles, loc="upper left", bbox_to_anchor=(1.01, 1.0),
-              fontsize=8, frameon=False)
+    # adjust_text cannot see the legend, so after placing it inside, check it covers
+    # nothing that matters (faded points may sit under it); if it does, move it outside.
+    leg = ax.legend(handles=handles, loc="best", fontsize=8, framealpha=0.9)
+    fig.canvas.draw()
+    box = leg.get_window_extent()
+    along_arrows = (np.linspace(0, 1, 25)[:, None, None] * tips).reshape(-1, 2)
+    marks = ax.transData.transform(np.r_[Z[shown, :2], km.cluster_centers_[:, :2], along_arrows])
+    if box.count_contains(marks) or any(box.overlaps(t.get_window_extent())
+                                        for t in feat_texts + label_texts):
+        leg.remove()
+        ax.legend(handles=handles, loc="upper left", bbox_to_anchor=(1.01, 1.0),
+                  fontsize=8, frameon=False)
     ax.set_xlabel(f"PC1 ({var[0]:.1%})")
     ax.set_ylabel(f"PC2 ({var[1]:.1%})")
     ax.set_title(f"{pos.name.upper()} player-seasons {TRAIN_SPAN}, k={res.k}\n"

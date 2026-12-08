@@ -1,0 +1,112 @@
+NFL STYLE ARCHETYPES AND TEAM SUCCESS: RESULTS
+Recorded 2026-12-05. Data: nflverse play-by-play, participation, NGS, and snap counts, 2016-2025 regular season. 2016-2024 is training; 2025 is the holdout.
+
+
+1. CLUSTERING
+-------------
+
+Method (cluster_pipeline.py): style features are z-scored within season, PCA is fit on 2016-2024 keeping the fewest components that reach 90% variance, and k-means (n_init=50) runs on the PC scores. 2025 players are projected with the training PCA and assigned to the nearest training centroid. The k rule shortlists every k within 0.02 silhouette of the best, drops any k with a cluster under 15 seasons, and takes the largest remaining k. A best silhouette under 0.25 is the threshold for calling the styles a continuum.
+
+Results by position:
+
+  Position  Player-seasons (2016-2025)  PCs  Best silhouette (k)  k used  Silhouette at k used
+  QB        407                         6    0.235 (2)            4       0.170
+  RB        508                         7    0.160 (2)            3       0.133
+  WR        935                         6    0.225 (2)            3       0.206
+  TE        579                         5    0.239 (2)            2       0.239
+
+QB k=4 and RB k=3 are interpretability overrides of the rule; WR k=3 and TE k=2 are the rule's picks.
+
+The clustering wasn't very useful as a way to find distinct player types. Every position's best silhouette falls below 0.25, and most sit around 0.15-0.24, so in PCA space the player-seasons form one continuous smear with no clean gaps between groups. k-means will always return k groups, but here the boundaries are cuts through a continuum, and a large share of players sit near a boundary and could reasonably belong to either side. The clusters are still usable as coarse descriptions of style (for example, an outside/vertical WR versus a slot/possession WR), but they shouldn't be presented as natural categories that the data separates on its own.
+
+Cluster descriptions (highest-usage or most central player-seasons in parentheses):
+
+  QB  c0: quick game (Brady '21-'22, Burrow '24)
+      c1: (Herbert '21, Winston '19, Bortles '16, Ryan '20)
+      c2: aggressive passers (Allen '21, Mahomes '21-'22, Herbert '22)
+      c3: designed-run QBs (Hurts '23, Allen '22-'23, Wilson '17)
+  RB  c0: inside / short-yardage specialist, high goal-line and short-yardage index (Jacobs, Singletary, Fournette)
+      c1: heavy-box back used on screens (Henry, Elliott, Taylor)
+      c2: outside / receiving back, light boxes (Gibbs, McKinnon, Bijan Robinson)
+  WR  c0: possession / slot (Thielen, Garcon, Kupp '21, Lamb '23)
+      c1: outside / vertical (Sutton, McLaurin, Metcalf, Jefferson '22, Adams '22-'23)
+      c2: designed touches / YAC, high rush share and behind-LOS targets (Kupp '18 and '22, Kirk '19, Hardman '21)
+  TE  c0: short-area / blocking TE (Ertz '18, Engram '23, Rudolph '16)
+      c1: downfield receiving TE (Kelce, Andrews '21, Bowers '24)
+
+Feature decisions made along the way:
+  - TE rush_share was dropped because 82% of TE seasons have zero carries, so a few gadget carries became a z-score outlier that formed its own cluster.
+  - TE target-shape rates are shrunk toward the season mean (empirical Bayes) because blocking TEs have too few targets for stable rates.
+  - Field-position features were removed or replaced (see section 3), since they leak team success into the clusters.
+
+
+2. TEAM-SEASON TABLE
+--------------------
+
+team_model.py builds one row per team-season (320 rows: 288 for 2016-2024, 32 for 2025). Each position contributes the share of the team's usage that went to each cluster (QB: dropbacks + designed runs, RB: carries + targets, WR/TE: targets). Usage is counted from play-by-play by team, so traded players are split between teams. The outcome is offensive EPA/play centered within season.
+
+Clustered players cover a median 92% of team QB usage, 37% of team carries + targets for RBs, 49% of team targets for WRs, and 17% of team targets for TEs. The WR and TE figures are shares of all team targets, so they are below 1 by design.
+
+
+3. FIELD-POSITION LEAKAGE (RB)
+------------------------------
+
+The first version of the RB clusters used inside_10_rate and short_yardage_rate, which measure how often a back's carries come near the goal line or on short yardage. Good offenses reach the goal line more often, so every back on a good offense scores high on these features regardless of running style. In that version the short-yardage / goal-line RB cluster share correlated r = +0.18 (p = 0.002) with team EPA/play, which was the only result to clear a Bonferroni correction.
+
+Dropping those features brought that correlation to r = +0.02 (p = 0.77), which confirms the effect was team success leaking into the style input. The final version replaces them with team-relative indexes: the back's situational carries divided by what his carry count would produce at his team's own situational rate (1 = team average, Asiata '16 and Hunt '23 at the top). The goal-line role stays in the clusters, and its correlation with team EPA stays near zero. inside_20_rate was dropped from WR and TE for the same reason; it carried little weight in either, so those clusters barely changed.
+
+
+4. DESCRIPTIVE CHECKS (2016-2024)
+---------------------------------
+
+QB main cluster (cluster with the most team dropbacks) vs season-centered EPA/play:
+  c0 -0.008, c1 -0.004, c2 +0.011, c3 +0.016 mean EPA/play
+  ANOVA p = 0.24, Kruskal-Wallis p = 0.39
+
+Correlation of each cluster share with season-centered EPA/play (n = 287-288):
+  QB shares     |r| <= 0.08, all p > 0.19
+  RB shares     |r| <= 0.04, all p > 0.5
+  WR c0 slot    r = +0.10, p = 0.08
+  WR c1 outside r = -0.17, p = 0.005 (just misses the Bonferroni cutoff of 0.004 for 12 tests)
+  WR c2 YAC     r = +0.09, p = 0.14
+  TE c1 downfield r = +0.11, p = 0.065
+
+The largest single correlation explains about 3% of the variance in team EPA/play.
+
+
+5. REGRESSION (team_regression.py)
+----------------------------------
+
+Fit on 2017-2024 (254 team-seasons; 2016 has no prior season), tested on 2025 (32). OLS with HC3 standard errors. Each position's cluster 0 is the baseline.
+
+Quality controls are prior-season, because same-season player EPA is a component of team EPA/play and would explain the outcome with itself:
+  lag_team_epa   team's season-centered EPA/play last season
+  qb_prior_epa   current QBs' previous-season EPA/dropback, weighted by current dropbacks
+  qb_prior_cov   share of dropbacks by QBs with a known prior season (18 team-seasons had none)
+
+  Model                 R2     adj R2   Leave-one-season-out R2   2025 R2   2025 RMSE
+  M1 style only         0.057  0.026    -0.028                    0.032     0.0727
+  M2 controls only      0.272  0.263     0.247                    0.289     0.0623
+  M3 controls + style   0.330  0.300     0.245                    0.268     0.0633
+
+Team style archetypes had low R^2 for team success. On their own the style shares explain 5.7% of the variance in season-centered EPA/play (2.6% adjusted), the joint test that all style terms are zero fails to reject (p = 0.11), and out of sample they do worse than predicting the league mean (leave-one-season-out R^2 = -0.028). Prior-season quality alone explains about 27%.
+
+Adding style to the quality controls is significant in-sample (joint HC3 Wald p = 0.02, classical nested F p = 0.009) and lifts R^2 from 0.27 to 0.33. However, the gain doesn't hold up on new data: leave-one-season-out R^2 stays flat (0.247 → 0.245) and 2025 R^2 drops (0.289 → 0.268), so the extra in-sample fit is mostly noise across eight style terms and 254 rows.
+
+Individual terms in M3 worth reporting:
+  - QB style matters once QB quality is held fixed. Relative to c0 (quick game), c2 is +0.027 EPA/play (p = 0.016) and c3 is +0.038 (p = 0.015). In M1 these weren't significant, because quality differences between QBs masked the style difference.
+  - WR c1 (outside / vertical) target share is -0.044 EPA/play per 100% of WR targets (p = 0.006). A realistic 20-point shift is about -0.009 EPA/play, small next to the 0.075 team-level standard deviation.
+  - RB style has no relationship with team EPA (joint p = 0.90). TE is borderline (p = 0.07).
+
+With this many tests, individual p-values around 0.01-0.02 are weak evidence on their own.
+
+
+FILES
+-----
+
+  features.py           feature building, shrinkage, team-relative RB indexes
+  cluster_pipeline.py   shared PCA / k-means pipeline and figures
+  {qb,rb,wr,te}_cluster.py   per-position runs -> data/{pos}_clusters.parquet, figures/{pos}_*.png
+  team_model.py         team-season table and descriptive checks -> data/team_seasons.parquet, figures/team_*.png
+  team_regression.py    step-3 models
+  nofield_cluster.py    superseded experiment (field-position features dropped outright)
